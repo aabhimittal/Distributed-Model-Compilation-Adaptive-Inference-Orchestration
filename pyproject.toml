@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "forge-inference"
-version = "0.1.0"
+version = "0.2.0"
 description = "FORGE: Distributed model compilation & adaptive inference orchestration on Ray / TensorRT / ONNX"
 readme = "README.md"
 requires-python = ">=3.10"

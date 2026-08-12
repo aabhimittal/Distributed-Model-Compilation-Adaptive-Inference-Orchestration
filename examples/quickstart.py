@@ -77,6 +77,24 @@ def main() -> None:
     print(f"min_precision=fp32 -> {accurate.hardware}/{accurate.precision.value} "
           f"({accurate.latency_ms:.2f}ms)")
 
+    # 5. Accuracy-gate every engine against the fp32 reference. Engines with
+    #    catastrophic precision loss (fp16 overflow, int8 collapse) get
+    #    quarantined and drop out of routing on the next refresh().
+    print("\nvalidating engines against fp32 reference:")
+    for r in forge.validate(model.model_id):
+        status = "pass" if r.passed else "QUARANTINED"
+        print(f"  {status:11s} {r.hardware}/{r.precision.value} "
+              f"rel_err={r.rel_err:.2e} cosine={r.cosine:.5f}")
+    router.refresh()
+
+    # 6. Speculative build: a new hardware profile starts compiling in the
+    #    background while the routers above keep serving.
+    spec = forge.build_async(model.model_id, hardware=["a100"])
+    print(f"\nbackground build started: {spec.progress()}")
+    spec.wait()
+    print(f"background build finished: {spec.progress()}")
+    print(f"router now sees {router.refresh()} engines after refresh")
+
 
 if __name__ == "__main__":
     main()

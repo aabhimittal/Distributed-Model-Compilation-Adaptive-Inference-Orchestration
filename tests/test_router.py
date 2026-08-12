@@ -107,6 +107,71 @@ def test_router_refresh_discovers_new_engines(mlp_model_path, cache_root):
     assert len(router.candidates()) == 2
 
 
+class TestExploringPolicy:
+    def _mixed_candidates(self):
+        warm = _candidate(Precision.FP16, 8.0)
+        for _ in range(10):
+            warm.stats.record(8.0)
+        cold = _candidate(Precision.INT8, 3.0)  # zero observations
+        cold.stats.ewma_latency_ms = None
+        cold.stats.observations = 0
+        return warm, cold
+
+    def test_cold_engine_gets_probed(self):
+        from forge.policies import ExploringPolicy
+
+        warm, cold = self._mixed_candidates()
+        policy = ExploringPolicy(every_n=10, min_observations=3)
+        ctx = RequestContext(latency_budget_ms=10)
+
+        picks = [policy.select([warm, cold], ctx) for _ in range(30)]
+        cold_picks = [p for p in picks if p is cold]
+        # Deterministic: exactly every 10th request explores the cold engine.
+        assert len(cold_picks) == 3
+        assert picks[9] is cold and picks[19] is cold
+
+    def test_exploration_respects_accuracy_floor(self):
+        from forge.policies import ExploringPolicy
+
+        warm, cold = self._mixed_candidates()  # cold is int8
+        policy = ExploringPolicy(every_n=5, min_observations=3)
+        ctx = RequestContext(min_precision=Precision.FP16)
+
+        picks = [policy.select([warm, cold], ctx) for _ in range(25)]
+        assert all(p is warm for p in picks)  # int8 violates the floor; never probed
+
+    def test_no_exploration_once_all_warm(self):
+        from forge.policies import ExploringPolicy
+
+        warm, cold = self._mixed_candidates()
+        for _ in range(5):
+            cold.stats.record(3.0)
+        policy = ExploringPolicy(every_n=5, min_observations=3)
+        ctx = RequestContext(latency_budget_ms=10)
+
+        picks = [policy.select([warm, cold], ctx) for _ in range(20)]
+        # Both warm: pure exploitation — most accurate in budget wins.
+        assert all(p is warm for p in picks)
+
+    def test_end_to_end_exploration_warms_all_engines(
+        self, mlp_model_path, cache_root, sample_input
+    ):
+        forge = Forge(cache_root=cache_root, executor="local")
+        model = forge.register(mlp_model_path)
+        forge.build(model.model_id, hardware=["cpu-generic"])
+
+        router = forge.router(model.model_id, policy="exploring")
+        for _ in range(60):
+            router.infer(sample_input, latency_budget_ms=50.0)
+
+        observations = [
+            s["observations"] for s in router.telemetry.snapshot().values()
+        ]
+        # Every engine variant has been exercised, not just the winner.
+        assert len(observations) == 2
+        assert all(n > 0 for n in observations)
+
+
 def test_router_errors_when_no_engines(mlp_model_path, cache_root):
     forge = Forge(cache_root=cache_root, executor="local")
     model = forge.register(mlp_model_path)
