@@ -104,8 +104,47 @@ class AccuracyFirstPolicy(RoutingPolicy):
         )
 
 
+class ExploringPolicy(RoutingPolicy):
+    """Wraps a base policy with deterministic cold-engine exploration.
+
+    A purely exploitative router can starve engines forever: once one variant
+    is warm and fits the budget, a cold variant's pessimistic prior means it
+    never gets picked — so its true latency is never learned, so it stays
+    cold. Every ``every_n``-th request, if an eligible engine has fewer than
+    ``min_observations`` samples, route to the least-observed one instead.
+
+    Deterministic (a counter, not a coin flip) so behavior is reproducible in
+    tests and traffic replays. The accuracy floor still applies to explored
+    picks — exploration never violates a request's correctness constraints.
+    Requests with a latency budget may transiently exceed it during an
+    exploration pick; that is the price of learning, bounded to 1/every_n of
+    traffic.
+    """
+
+    def __init__(
+        self,
+        base: RoutingPolicy | None = None,
+        every_n: int = 20,
+        min_observations: int = 3,
+    ):
+        self.base = base or LatencyBudgetPolicy()
+        self.every_n = max(2, every_n)
+        self.min_observations = min_observations
+        self._counter = 0
+
+    def select(self, candidates, ctx):
+        self._counter += 1
+        if self._counter % self.every_n == 0:
+            eligible = [c for c in candidates if self._accuracy_ok(c, ctx)]
+            cold = [c for c in eligible if c.stats.observations < self.min_observations]
+            if cold:
+                return min(cold, key=lambda c: c.stats.observations)
+        return self.base.select(candidates, ctx)
+
+
 POLICIES: dict[str, type[RoutingPolicy]] = {
     "latency-budget": LatencyBudgetPolicy,
     "fastest": FastestPolicy,
     "accuracy-first": AccuracyFirstPolicy,
+    "exploring": ExploringPolicy,
 }

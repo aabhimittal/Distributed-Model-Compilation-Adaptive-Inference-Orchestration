@@ -3,6 +3,7 @@
     forge targets                          # list hardware profiles
     forge plan model.onnx --hardware t4    # dry-run the build matrix
     forge build model.onnx                 # compile all targets in parallel
+    forge validate model.onnx              # accuracy-gate every cached engine
     forge bench model.onnx --budget-ms 5   # build, then route synthetic traffic
 """
 
@@ -61,6 +62,31 @@ def cmd_build(args) -> int:
     return 1 if report.failed else 0
 
 
+def cmd_validate(args) -> int:
+    forge = _make_forge(args)
+    model = forge.register(args.model)
+    report = forge.build(
+        model.model_id, hardware=args.hardware, precisions=_parse_precisions(args.precisions)
+    )
+    if report.failed:
+        print(report.summary(), file=sys.stderr)
+
+    reports = forge.validate(model.model_id)
+    if not reports:
+        print("no cached engines to validate", file=sys.stderr)
+        return 1
+    any_failed = False
+    for r in sorted(reports, key=lambda r: (r.hardware, r.precision.value)):
+        status = "PASS" if r.passed else "QUARANTINED"
+        line = (f"  {status:11s} {r.hardware}/{r.precision.value} "
+                f"[{r.token[:8]}] rel_err={r.rel_err:.4g} cos={r.cosine:.5f}")
+        if r.reason:
+            line += f"  ({r.reason})"
+        print(line)
+        any_failed |= not r.passed
+    return 1 if any_failed else 0
+
+
 def cmd_bench(args) -> int:
     forge = _make_forge(args)
     model = forge.register(args.model)
@@ -108,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn, help_text in [
         ("plan", cmd_plan, "show the compilation plan without building"),
         ("build", cmd_build, "compile the model for all targets in parallel"),
+        ("validate", cmd_validate, "accuracy-gate every cached engine of the model"),
         ("bench", cmd_bench, "build then route synthetic traffic"),
     ]:
         p = sub.add_parser(name, help=help_text)
@@ -124,7 +151,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     handlers = {"targets": cmd_targets, "plan": cmd_plan, "build": cmd_build,
-                "bench": cmd_bench}
+                "validate": cmd_validate, "bench": cmd_bench}
     return handlers[args.command](args)
 
 

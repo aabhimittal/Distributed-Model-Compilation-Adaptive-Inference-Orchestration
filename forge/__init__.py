@@ -14,22 +14,25 @@ from .config import (
     Precision,
     TargetCatalog,
 )
-from .orchestrator import BuildReport, Forge
+from .orchestrator import BuildReport, Forge, SpeculativeBuild
 from .planner import CompilationJob, CompilationPlan, plan
 from .policies import (
     POLICIES,
     AccuracyFirstPolicy,
+    ExploringPolicy,
     FastestPolicy,
     LatencyBudgetPolicy,
     RequestContext,
 )
 from .registry import ModelRecord, ModelRegistry
 from .router import AdaptiveRouter, RoutedResult
+from .validation import AccuracyValidator, Tolerance, ValidationReport
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AccuracyFirstPolicy",
+    "AccuracyValidator",
     "AdaptiveRouter",
     "BUILTIN_PROFILES",
     "BuildReport",
@@ -37,6 +40,7 @@ __all__ = [
     "CompilationPlan",
     "CompilationTarget",
     "EngineCache",
+    "ExploringPolicy",
     "FastestPolicy",
     "Forge",
     "HardwareProfile",
@@ -47,6 +51,9 @@ __all__ = [
     "Precision",
     "RequestContext",
     "RoutedResult",
+    "SpeculativeBuild",
     "TargetCatalog",
+    "Tolerance",
+    "ValidationReport",
     "plan",
 ]

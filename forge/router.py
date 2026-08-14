@@ -48,11 +48,16 @@ class AdaptiveRouter:
         cache: EngineCache,
         policy: RoutingPolicy | None = None,
         catalog: TargetCatalog | None = None,
+        require_validation: bool = False,
     ):
+        """``require_validation=True`` serves only engines with a *passed*
+        accuracy verdict; the default serves unvalidated engines but always
+        skips quarantined (validation-failed) ones."""
         self.model_sha = model_sha
         self.cache = cache
         self.policy = policy or LatencyBudgetPolicy()
         self.catalog = catalog or TargetCatalog()
+        self.require_validation = require_validation
         self.telemetry = TelemetryStore()
         self._engines: dict[str, EngineHandle] = {}
         self._candidates: dict[str, EngineCandidate] = {}
@@ -62,20 +67,28 @@ class AdaptiveRouter:
         """Re-scan the cache for engine variants of this model.
 
         Cheap and idempotent — call it on a timer so engines still being
-        compiled by the cluster become routable the moment they land.
+        compiled by the cluster become routable the moment they land, and so
+        engines quarantined by the accuracy gate (or corrupted on disk) drop
+        out of rotation. Telemetry survives refreshes.
         """
+        fresh: dict[str, EngineCandidate] = {}
         for token in self.cache.tokens():
-            if token in self._candidates:
-                continue
-            entry = self.cache.get(token)
+            entry = self.cache.get(token)  # integrity-verified; heals corruption
             if entry is None or entry.metadata.get("model_sha") != self.model_sha:
                 continue
-            self._candidates[token] = EngineCandidate(
+            verdict = self.cache.read_validation(token)
+            if verdict is not None and not verdict.get("passed", False):
+                self._engines.pop(token, None)  # unload quarantined engine
+                continue
+            if self.require_validation and verdict is None:
+                continue
+            fresh[token] = self._candidates.get(token) or EngineCandidate(
                 token=token,
                 precision=Precision(entry.metadata["precision"]),
                 hardware=entry.metadata["hardware"],
                 stats=self.telemetry.for_engine(token),
             )
+        self._candidates = fresh
         return len(self._candidates)
 
     def candidates(self) -> list[EngineCandidate]:
@@ -154,13 +167,20 @@ def as_ray_actor(**actor_options):
 
     @ray.remote(**actor_options)
     class _RouterActor:
-        def __init__(self, model_sha: str, cache_root: str, policy_name: str = "latency-budget"):
+        def __init__(
+            self,
+            model_sha: str,
+            cache_root: str,
+            policy_name: str = "latency-budget",
+            require_validation: bool = False,
+        ):
             from .policies import POLICIES
 
             self._router = AdaptiveRouter(
                 model_sha=model_sha,
                 cache=EngineCache(cache_root),
                 policy=POLICIES[policy_name](),
+                require_validation=require_validation,
             )
 
         def refresh(self) -> int:

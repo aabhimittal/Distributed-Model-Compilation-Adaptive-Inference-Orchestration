@@ -66,6 +66,18 @@ flowchart LR
    budget *right now*" with EWMA latency + in-flight load per engine. SLA
    changes, traffic spikes, and degraded-accuracy fallbacks are routing
    decisions, not rebuilds.
+4. **Engines are gated, not trusted.** Reduced precision can silently break a
+   model — fp16 overflows to inf past ~65504, int8 craters on outlier-heavy
+   weights — and the build succeeds anyway. FORGE runs every engine through a
+   golden-input battery against the fp32 reference (scale-invariant relative
+   error + cosine similarity + finiteness) and **quarantines** failures in
+   the shared cache: every router drops them on its next refresh, and traffic
+   falls back to the most accurate healthy variant automatically.
+5. **Speculative, tiered builds.** `build_async` returns immediately: serve
+   through whatever tier is already cached (an ORT engine builds in seconds)
+   while the expensive TRT matrix compiles behind live traffic; routers
+   hot-swap to better engines as they land — the same trick JIT runtimes use,
+   applied to model compilation.
 
 ## Quickstart
 
@@ -96,6 +108,7 @@ Or via the CLI:
 forge targets                                   # list hardware profiles
 forge plan  model.onnx --hardware t4 a100       # dry-run the build matrix
 forge build model.onnx                          # parallel compile, all targets
+forge validate model.onnx                       # accuracy-gate every engine
 forge bench model.onnx --budget-ms 5 --requests 200
 ```
 
@@ -138,18 +151,20 @@ Linux box.
 forge/
 ├── config.py        # Precision, HardwareProfile, CompilationTarget, TargetCatalog
 ├── registry.py      # content-addressed ONNX model registry
-├── planner.py       # build matrix -> jobs, cache dedup, priority ordering
-├── cache.py         # content-addressed engine cache (atomic, shareable)
-├── executor.py      # RayExecutor (custom-resource placement) / LocalExecutor
+├── planner.py       # build matrix -> jobs, cache dedup, poison-job quarantine
+├── cache.py         # content-addressed engine cache (atomic, checksummed,
+│                    #   self-healing, LRU-bounded, shareable)
+├── executor.py      # RayExecutor / LocalExecutor, sync + async (speculative)
 ├── backends/
 │   ├── base.py      # CompilerBackend / EngineHandle abstraction
 │   ├── trt_backend.py   # TensorRT builder + CUDA execution
 │   └── ort_backend.py   # portable ONNX Runtime compilation path
+├── validation.py    # golden-input accuracy gates + engine quarantine
 ├── telemetry.py     # per-engine EWMA latency + in-flight load
-├── policies.py      # latency-budget / fastest / accuracy-first routing
+├── policies.py      # latency-budget / fastest / accuracy-first / exploring
 ├── router.py        # AdaptiveRouter (+ Ray actor wrapper)
-├── orchestrator.py  # Forge facade
-└── cli.py           # forge targets|plan|build|bench
+├── orchestrator.py  # Forge facade (build, build_async, validate, router)
+└── cli.py           # forge targets|plan|build|validate|bench
 ```
 
 Key design decisions:
@@ -160,12 +175,22 @@ Key design decisions:
 - **The planner double-subtracts**: once at plan time, and each worker
   re-checks the cache before compiling, so concurrent builds of the same model
   across orchestrators never duplicate work.
-- **Cold-start priors**: unobserved engines get pessimistic latency priors
-  ordered by precision, so the router explores them without ever inverting the
-  accuracy ordering on cold data.
+- **The cache is hostile-environment-ready**: every artifact carries its
+  SHA-256; a corrupted entry (torn NFS write) is detected on read, evicted,
+  and transparently recompiled by the next plan. With `max_cache_bytes` set,
+  least-recently-used engines are evicted to stay under the cap.
+- **Poison jobs are quarantined**: a model that persistently fails compilation
+  (bad export, truncated upload) stops being retried after `max_failures`
+  attempts — the failure memory lives in the shared cache, so every
+  orchestrator sees it. `force=True` clears it after a fix.
+- **Cold-start priors + bounded exploration**: unobserved engines get
+  pessimistic latency priors ordered by precision, and the `exploring` policy
+  probes cold engines deterministically (every Nth request) so telemetry
+  warms up without inverting accuracy ordering or exceeding 1/N of traffic.
 - **Graceful degradation**: an unmeetable latency budget routes to the fastest
   engine rather than failing the request; missing hardware fails fast at
-  scheduling time under `strict_placement=True`.
+  scheduling time under `strict_placement=True`; a NaN request or empty batch
+  is served, not crashed on.
 
 ## Tests
 
@@ -173,10 +198,17 @@ Key design decisions:
 pytest tests/ -v
 ```
 
-36 tests cover the registry, cache atomicity, planner dedup/invalidation,
-per-precision compilation numerics, routing policies (budget, floor, load
-shifting), telemetry feedback, and full Ray integration (distributed fan-out,
-strict placement failure, router-as-actor).
+74 tests cover the registry, cache atomicity/integrity/eviction, planner
+dedup/invalidation/quarantine, per-precision compilation numerics, accuracy
+gates (including fp16-overflow quarantine and fallback), routing policies
+(budget, floor, load shifting, exploration), speculative builds, telemetry
+feedback, and full Ray integration (distributed fan-out, strict placement
+failure, router-as-actor).
+
+`tests/test_industrial_edge_cases.py` is a dedicated battery of production
+failure modes: torn writes on shared storage, poison models that crash the
+builder, orchestrator stampedes on one cache, batch-0 / NaN / oversized
+traffic, and in-flight leak checks after failed requests.
 
 ## License
 
